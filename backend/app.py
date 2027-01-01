@@ -15,6 +15,7 @@ from bson.objectid import ObjectId
 from pymongo import MongoClient
 
 from detector import DETECTION_INTERVAL_SECONDS, run_detection
+from investigator import investigate_alert
 
 load_dotenv()
 
@@ -44,6 +45,7 @@ client = MongoClient(MONGO_URI)
 db = client[MONGO_DB_NAME]
 logs_collection = db["api_logs"]
 alerts_collection = db["api_alerts"]
+blocked_ips_collection = db["blocked_ips"]
 
 # In-memory state for the single-flight 30s demo runner
 _demo_lock = threading.Lock()
@@ -66,6 +68,10 @@ def ensure_indexes():
         logs_collection.create_index("timestamp", expireAfterSeconds=API_LOG_TTL_SECONDS)
     except Exception as e:
         print(f"Warning: failed to ensure TTL index on api_logs: {e}", flush=True)
+    try:
+        blocked_ips_collection.create_index("ip_address", unique=True)
+    except Exception as e:
+        print(f"Warning: failed to ensure index on blocked_ips: {e}", flush=True)
 
 
 def _detector_loop():
@@ -239,17 +245,28 @@ def prepare_request_log():
         or request.path.startswith('/api/dashboard')
         or request.path.startswith('/api/explain')
         or request.path.startswith('/api/demo/')
+        or request.path.startswith('/api/alerts/')
+        or request.path.startswith('/api/blocked-ips')
     ):
         return
 
+    client_ip = _resolve_client_ip()
     g._pending_log = {
-        "ip_address": _resolve_client_ip(),
+        "ip_address": client_ip,
         "endpoint": request.path,
         "method": request.method,
         "payload": request.get_json(silent=True) or {},
         "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "user_agent": request.headers.get("User-Agent"),
     }
+
+    # Enforce human-approved IP blocks on monitored API traffic routes.
+    if request.path in ('/api/login', '/api/payment', '/api/add-to-cart'):
+        try:
+            if blocked_ips_collection.find_one({"ip_address": client_ip}):
+                return jsonify({"error": "IP address is blocked."}), 403
+        except Exception as e:
+            print(f"Warning: blocked IP lookup failed: {e}", flush=True)
 
 
 @app.after_request
@@ -348,6 +365,12 @@ def get_dashboard():
         for bucket, count in sorted(reqs_by_bucket.items())
     ]
 
+    blocked_ips = [
+        doc["ip_address"]
+        for doc in blocked_ips_collection.find({}, {"_id": 0, "ip_address": 1})
+        if doc.get("ip_address")
+    ]
+
     return jsonify({
         "stats": {
             "requests": len(logs),
@@ -355,6 +378,7 @@ def get_dashboard():
             "activeIps": len(ips)
         },
         "alerts": alerts,
+        "blockedIps": blocked_ips,
         "chart": chart_data[-60:],
         "window": window,
     })
@@ -436,6 +460,119 @@ def find_alert_by_id(alert_id):
         pass
 
     return alerts_collection.find_one({"id": alert_id})
+
+
+@app.route('/api/alerts/<alert_id>/investigate', methods=['POST'])
+def investigate_alert_route(alert_id):
+    alert = find_alert_by_id(alert_id)
+    if not alert:
+        return jsonify({'error': 'Alert not found.'}), 404
+
+    payload = request.get_json(silent=True) or {}
+    force = bool(payload.get('force', False))
+
+    cached_result = alert.get('investigation')
+    if cached_result and not force:
+        return jsonify({
+            'alert_id': str(alert.get('id') or alert.get('_id')),
+            'cached': True,
+            'investigation': cached_result,
+        })
+
+    result = investigate_alert(
+        alert=alert,
+        logs_collection=logs_collection,
+        alerts_collection=alerts_collection,
+        api_key=os.environ.get('GEMINI_API_KEY', ''),
+        model_name=GEMINI_MODEL,
+    )
+
+    alerts_collection.update_one(
+        {'_id': alert['_id']},
+        {
+            '$set': {
+                'investigation': result,
+                'updated_at': datetime.datetime.now(datetime.timezone.utc),
+            }
+        },
+    )
+
+    return jsonify({
+        'alert_id': str(alert.get('id') or alert.get('_id')),
+        'cached': False,
+        'investigation': result,
+    })
+
+
+@app.route('/api/blocked-ips', methods=['GET'])
+def list_blocked_ips():
+    entries = []
+    for doc in blocked_ips_collection.find().sort("blocked_at", -1):
+        entry = {
+            "ip_address": doc.get("ip_address"),
+            "reason": doc.get("reason", ""),
+            "alert_id": doc.get("alert_id"),
+            "blocked_by": doc.get("blocked_by", "human_admin"),
+        }
+        blocked_at = doc.get("blocked_at")
+        if isinstance(blocked_at, datetime.datetime):
+            if blocked_at.tzinfo is None:
+                blocked_at = blocked_at.replace(tzinfo=datetime.timezone.utc)
+            entry["blocked_at"] = blocked_at.isoformat()
+        entries.append(entry)
+    return jsonify({"blocked_ips": entries})
+
+
+@app.route('/api/blocked-ips', methods=['POST'])
+@require_admin_token
+def block_ip():
+    payload = request.get_json(silent=True) or {}
+    raw_ip = str(payload.get("ip_address", "")).strip()
+    try:
+        ip = str(ipaddress.ip_address(raw_ip))
+    except ValueError:
+        return jsonify({"error": "Invalid IP address."}), 400
+
+    reason = str(payload.get("reason", "")).strip()[:240]
+    alert_id = str(payload.get("alert_id", "")).strip()[:64] or None
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    blocked_ips_collection.update_one(
+        {"ip_address": ip},
+        {
+            "$set": {
+                "ip_address": ip,
+                "reason": reason,
+                "alert_id": alert_id,
+                "blocked_at": now,
+                "blocked_by": "human_admin",
+            }
+        },
+        upsert=True,
+    )
+
+    return jsonify({
+        "status": "blocked",
+        "entry": {
+            "ip_address": ip,
+            "reason": reason,
+            "alert_id": alert_id,
+            "blocked_at": now.isoformat(),
+            "blocked_by": "human_admin",
+        },
+    }), 201
+
+
+@app.route('/api/blocked-ips/<path:ip_address>', methods=['DELETE'])
+@require_admin_token
+def unblock_ip(ip_address):
+    try:
+        ip = str(ipaddress.ip_address(str(ip_address).strip()))
+    except ValueError:
+        return jsonify({"error": "Invalid IP address."}), 400
+
+    blocked_ips_collection.delete_one({"ip_address": ip})
+    return jsonify({"status": "unblocked", "ip_address": ip})
 
 
 @app.route('/api/alerts/<alert_id>/status', methods=['PATCH'])

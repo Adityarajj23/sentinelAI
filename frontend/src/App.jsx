@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
-import { ShieldAlert, Activity, Cpu, Sparkles, Play, Filter, Clock3, Lock } from 'lucide-react';
+import { ShieldAlert, Activity, Cpu, Sparkles, Play, Filter, Clock3, Lock, Search, Ban, CheckCircle2 } from 'lucide-react';
 import './index.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
@@ -11,6 +11,13 @@ const WINDOW_META = {
   '1h': { label: 'Last 1 hour', bucket: '1-minute buckets' },
   '5h': { label: 'Last 5 hours', bucket: '5-minute buckets' },
   '24h': { label: 'Last 24 hours', bucket: '15-minute buckets' },
+};
+
+const ACTION_LABELS = {
+  block_ip: 'Block IP',
+  rate_limit: 'Rate Limit',
+  monitor: 'Monitor',
+  dismiss: 'Dismiss',
 };
 
 const DEFAULT_DEMO_STATE = {
@@ -36,9 +43,14 @@ function formatAlertTime(timestamp) {
 
 function App() {
   const [alerts, setAlerts] = useState([]);
+  const [blockedIps, setBlockedIps] = useState([]);
   const [stats, setStats] = useState({ requests: 0, anomalies: 0, activeIps: 0 });
   const [chartData, setChartData] = useState([]);
   const [insightData, setInsightData] = useState({});
+  const [investigations, setInvestigations] = useState({});
+  const [investigationMeta, setInvestigationMeta] = useState({});
+  const [investigatingIds, setInvestigatingIds] = useState({});
+  const [blockBusyIps, setBlockBusyIps] = useState({});
   const [isConnected, setIsConnected] = useState(true);
   const [demoState, setDemoState] = useState(DEFAULT_DEMO_STATE);
   const [demoMode, setDemoMode] = useState(false);
@@ -56,6 +68,7 @@ function App() {
       if (!resp.ok) throw new Error("Backend error");
       const data = await resp.json();
       setAlerts(data.alerts);
+      setBlockedIps(Array.isArray(data.blockedIps) ? data.blockedIps : []);
       setStats(data.stats);
       setChartData(data.chart);
       setIsConnected(true);
@@ -70,6 +83,7 @@ function App() {
       if (cached) {
         const parsed = JSON.parse(cached);
         setAlerts(parsed.alerts);
+        setBlockedIps(Array.isArray(parsed.blockedIps) ? parsed.blockedIps : []);
         setStats(parsed.stats);
         setChartData(parsed.chart);
       } else {
@@ -135,8 +149,10 @@ function App() {
     setAlertStatusMessage('Admin token saved for this browser session.');
   };
 
+  const getAdminToken = () => (sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || adminTokenInput).trim();
+
   const updateAlertStatus = async (alertId, status) => {
-    const token = (sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || adminTokenInput).trim();
+    const token = getAdminToken();
     if (!token) {
       setAlertStatusMessage('Enter the server admin token to update alert status.');
       return;
@@ -167,6 +183,97 @@ function App() {
       }));
     } catch (error) {
       setAlertStatusMessage(error.message || 'Failed to update alert status.');
+    }
+  };
+
+  const investigateAlert = async (alertId, force = false) => {
+    setInvestigatingIds(prev => ({ ...prev, [alertId]: true }));
+    setInvestigationMeta(prev => ({ ...prev, [alertId]: { error: '' } }));
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/alerts/${alertId}/investigate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(force ? { force: true } : {}),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Investigation failed.');
+      }
+
+      setInvestigations(prev => ({ ...prev, [alertId]: data.investigation }));
+      setInvestigationMeta(prev => ({ ...prev, [alertId]: { cached: Boolean(data.cached), error: '' } }));
+      setAlerts(prev => prev.map(alert => {
+        const currentId = alert.id || alert._id;
+        if (currentId === alertId) {
+          return { ...alert, investigation: data.investigation };
+        }
+        return alert;
+      }));
+    } catch (error) {
+      setInvestigationMeta(prev => ({
+        ...prev,
+        [alertId]: { error: error.message || 'Investigation failed.' },
+      }));
+    } finally {
+      setInvestigatingIds(prev => ({ ...prev, [alertId]: false }));
+    }
+  };
+
+  const blockIp = async (ipAddress, reason, alertId) => {
+    const token = getAdminToken();
+    if (!token) {
+      setAlertStatusMessage('Enter the server admin token in Alert Filters to block an IP.');
+      return;
+    }
+
+    setBlockBusyIps(prev => ({ ...prev, [ipAddress]: true }));
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/blocked-ips`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Token': token,
+        },
+        body: JSON.stringify({ ip_address: ipAddress, reason, alert_id: alertId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Failed to block IP.');
+      }
+      setBlockedIps(prev => (prev.includes(ipAddress) ? prev : [ipAddress, ...prev]));
+      setAlertStatusMessage(`Blocked ${ipAddress} (approved manually).`);
+    } catch (error) {
+      setAlertStatusMessage(error.message || 'Failed to block IP.');
+    } finally {
+      setBlockBusyIps(prev => ({ ...prev, [ipAddress]: false }));
+    }
+  };
+
+  const unblockIp = async (ipAddress) => {
+    const token = getAdminToken();
+    if (!token) {
+      setAlertStatusMessage('Enter the server admin token in Alert Filters to unblock an IP.');
+      return;
+    }
+
+    setBlockBusyIps(prev => ({ ...prev, [ipAddress]: true }));
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/blocked-ips/${encodeURIComponent(ipAddress)}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Admin-Token': token,
+        },
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Failed to unblock IP.');
+      }
+      setBlockedIps(prev => prev.filter(ip => ip !== ipAddress));
+      setAlertStatusMessage(`Unblocked ${ipAddress}.`);
+    } catch (error) {
+      setAlertStatusMessage(error.message || 'Failed to unblock IP.');
+    } finally {
+      setBlockBusyIps(prev => ({ ...prev, [ipAddress]: false }));
     }
   };
 
@@ -363,7 +470,7 @@ function App() {
                 </select>
               </label>
               <label className="filter-field">
-                <span className="metric-title-row"><Lock size={12} /> Admin Token (status updates)</span>
+                <span className="metric-title-row"><Lock size={12} /> Admin Token (status &amp; IP block)</span>
                 <div className="token-row">
                   <input
                     className="token-input"
@@ -390,39 +497,128 @@ function App() {
               {filteredAlerts.length === 0 ? (
                 <p className="empty-state">No anomalies detected yet.</p>
               ) : (
-                filteredAlerts.map((alert) => (
-                  <div key={alert.id || alert._id} className="alert-item">
-                    <div className="alert-header">
-                      <span className="alert-ip">{alert.ip_address}</span>
-                      <div className="alert-badges">
-                        <span className="alert-badge">{alert.type}</span>
-                        <span className={`alert-status-badge alert-status-${(alert.status || 'new').toLowerCase()}`}>{alert.status || 'new'}</span>
+                filteredAlerts.map((alert) => {
+                  const alertId = alert.id || alert._id;
+                  const inv = investigations[alertId] || alert.investigation || null;
+                  const meta = investigationMeta[alertId] || {};
+                  const isBusy = Boolean(investigatingIds[alertId]);
+                  const isBlocked = blockedIps.includes(alert.ip_address);
+                  const isBlockBusy = Boolean(blockBusyIps[alert.ip_address]);
+
+                  return (
+                    <div key={alertId} className="alert-item">
+                      <div className="alert-header">
+                        <span className="alert-ip">{alert.ip_address}</span>
+                        <div className="alert-badges">
+                          <span className="alert-badge">{alert.type}</span>
+                          <span className={`alert-status-badge alert-status-${(alert.status || 'new').toLowerCase()}`}>{alert.status || 'new'}</span>
+                          {isBlocked && <span className="alert-blocked-badge">Blocked</span>}
+                        </div>
                       </div>
-                    </div>
-                    <div className="alert-reason">{alert.reason}</div>
-                    <div className="alert-meta">
-                      <span className="alert-meta-chip">Severity: {alert.severity || 'medium'}</span>
-                      <span className="alert-meta-chip">Confidence: {alert.confidence ?? 70}%</span>
-                      {formatAlertTime(alert.timestamp) && (
-                        <span className="alert-meta-chip alert-time-chip">
-                          <Clock3 size={11} /> {formatAlertTime(alert.timestamp)}
-                        </span>
+                      <div className="alert-reason">{alert.reason}</div>
+                      <div className="alert-meta">
+                        <span className="alert-meta-chip">Severity: {alert.severity || 'medium'}</span>
+                        <span className="alert-meta-chip">Confidence: {alert.confidence ?? 70}%</span>
+                        {formatAlertTime(alert.timestamp) && (
+                          <span className="alert-meta-chip alert-time-chip">
+                            <Clock3 size={11} /> {formatAlertTime(alert.timestamp)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="alert-actions">
+                        <button className="btn-mini" onClick={() => updateAlertStatus(alertId, 'investigating')}>Investigating</button>
+                        <button className="btn-mini" onClick={() => updateAlertStatus(alertId, 'resolved')}>Resolved</button>
+                      </div>
+                      <div className="alert-actions">
+                        <button className="btn-insight" onClick={() => explainAnomaly(alertId, alert.ip_address)}>
+                          <Sparkles size={14} /> Explain Anomaly
+                        </button>
+                        <button
+                          className="btn-investigate"
+                          disabled={isBusy}
+                          onClick={() => investigateAlert(alertId, Boolean(inv))}
+                        >
+                          <Search size={14} /> {isBusy ? 'Investigating...' : inv ? 'Re-run Investigate' : 'Investigate'}
+                        </button>
+                      </div>
+                      {insightData[alertId] && (
+                        <div className="ai-insight-box">
+                          <strong>AI Insight:</strong> {insightData[alertId]}
+                        </div>
+                      )}
+                      {meta.error && (
+                        <div className="inv-error">{meta.error}</div>
+                      )}
+                      {inv && (
+                        <div className="investigation-box">
+                          <div className="inv-header">
+                            <strong className="inv-title">{inv.attack_type}</strong>
+                            <div className="alert-badges">
+                              <span className="alert-meta-chip">Confidence: {inv.confidence}%</span>
+                              <span className="alert-meta-chip">
+                                {inv.source === 'gemini' ? 'Gemini Agent' : 'Template Fallback'}
+                              </span>
+                              {meta.cached && <span className="alert-meta-chip">Cached</span>}
+                            </div>
+                          </div>
+
+                          <div className="inv-action-row">
+                            <span className={`inv-action-badge inv-action-${inv.recommended_action}`}>
+                              Recommended: {ACTION_LABELS[inv.recommended_action] || inv.recommended_action}
+                            </span>
+                            <span className="inv-action-reason">{inv.action_reason}</span>
+                          </div>
+
+                          {Array.isArray(inv.evidence) && inv.evidence.length > 0 && (
+                            <div className="inv-section">
+                              <div className="inv-label">Evidence</div>
+                              <ul className="inv-evidence-list">
+                                {inv.evidence.map((item, idx) => (
+                                  <li key={idx}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {Array.isArray(inv.steps) && inv.steps.length > 0 && (
+                            <div className="inv-section">
+                              <div className="inv-label">Tool Steps ({inv.steps.length}/5)</div>
+                              <ol className="inv-steps-list">
+                                {inv.steps.map((step) => (
+                                  <li key={step.step} className="inv-step-item">
+                                    <span className="inv-step-tool">#{step.step} {step.tool}</span>
+                                    <span className="inv-step-summary">{step.summary}</span>
+                                  </li>
+                                ))}
+                              </ol>
+                            </div>
+                          )}
+
+                          <div className="inv-human-bar">
+                            {isBlocked ? (
+                              <button
+                                className="btn-mini"
+                                disabled={isBlockBusy}
+                                onClick={() => unblockIp(alert.ip_address)}
+                              >
+                                <CheckCircle2 size={13} /> {isBlockBusy ? 'Updating...' : 'Unblock IP'}
+                              </button>
+                            ) : (
+                              <button
+                                className="btn-mini btn-block-ip"
+                                disabled={isBlockBusy}
+                                onClick={() => blockIp(alert.ip_address, `${inv.attack_type}: ${inv.action_reason}`, alertId)}
+                              >
+                                <Ban size={13} /> {isBlockBusy ? 'Blocking...' : `Block ${alert.ip_address}`}
+                              </button>
+                            )}
+                            <span className="inv-approval-note">Human click required to enforce IP blocks.</span>
+                          </div>
+                        </div>
                       )}
                     </div>
-                    <div className="alert-actions">
-                      <button className="btn-mini" onClick={() => updateAlertStatus(alert.id || alert._id, 'investigating')}>Investigating</button>
-                      <button className="btn-mini" onClick={() => updateAlertStatus(alert.id || alert._id, 'resolved')}>Resolved</button>
-                    </div>
-                    <button className="btn-insight" onClick={() => explainAnomaly(alert.id || alert._id, alert.ip_address)}>
-                      <Sparkles size={14} /> Explain Anomaly
-                    </button>
-                    {insightData[alert.id || alert._id] && (
-                      <div className="ai-insight-box">
-                        <strong>AI Insight:</strong> {insightData[alert.id || alert._id]}
-                      </div>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
