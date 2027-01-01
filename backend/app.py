@@ -1,5 +1,6 @@
 import datetime
 import hmac
+import ipaddress
 import os
 import random
 import threading
@@ -7,7 +8,7 @@ import time
 from functools import wraps
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from google import genai
 from bson.objectid import ObjectId
@@ -33,6 +34,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 API_LOG_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 DEMO_DURATION_SECONDS = 30
 DEMO_ATTACK_DELAY_SECONDS = 4
+SIMULATOR_ENVIRON_KEY = "sentinel.simulator"
 
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": FRONTEND_ORIGINS}})
@@ -85,6 +87,30 @@ def start_detector_thread():
         _detector_started = True
 
 
+def _extract_forwarded_ip(header_value):
+    """Safely parse a comma-separated X-Forwarded-For list and return the first valid IP."""
+    if not header_value:
+        return None
+    for part in header_value.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+    return None
+
+
+def _resolve_client_ip():
+    """Trust X-Forwarded-For only for in-process simulator requests."""
+    if request.environ.get(SIMULATOR_ENVIRON_KEY) is True:
+        forwarded_ip = _extract_forwarded_ip(request.headers.get("X-Forwarded-For", ""))
+        if forwarded_ip:
+            return forwarded_ip
+    return request.remote_addr or "unknown"
+
+
 def _build_demo_status_snapshot_locked():
     now = datetime.datetime.now(datetime.timezone.utc)
     running = bool(_demo_state["running"])
@@ -119,10 +145,11 @@ def _run_demo_traffic(duration_seconds):
     normal_ips = ["192.168.1.10", "10.0.0.5", "172.16.0.2"]
     attacker_ip = "99.99.99.99"
     normal_endpoints = [
-        ("/api/login", lambda: {"username": random.choice(["admin", "user1", "user2"])}),
+        ("/api/login", lambda: {"username": "admin" if random.random() < 0.9 else "user_typo"}),
         ("/api/payment", lambda: {"amount": random.randint(10, 500)}),
         ("/api/add-to-cart", lambda: {"item_id": random.randint(1, 100)}),
     ]
+    attack_usernames = ["root", "guest", "test", "admin123", "administrator"]
 
     start = time.monotonic()
     deadline = start + duration_seconds
@@ -146,6 +173,7 @@ def _run_demo_traffic(duration_seconds):
                             endpoint,
                             json=payload_gen(),
                             headers={"X-Forwarded-For": ip, "User-Agent": "SentinelDemo/1.0"},
+                            environ_overrides={SIMULATOR_ENVIRON_KEY: True},
                         )
                         with _demo_lock:
                             _demo_state["normal_count"] += 1
@@ -157,10 +185,12 @@ def _run_demo_traffic(duration_seconds):
                 now = time.monotonic()
                 if now < deadline and now >= next_attack:
                     try:
+                        username = "admin" if random.random() < 0.08 else random.choice(attack_usernames)
                         test_client.post(
                             "/api/login",
-                            json={"username": "admin"},
+                            json={"username": username},
                             headers={"X-Forwarded-For": attacker_ip, "User-Agent": "SentinelDemoAttack/1.0"},
+                            environ_overrides={SIMULATOR_ENVIRON_KEY: True},
                         )
                         with _demo_lock:
                             _demo_state["attack_count"] += 1
@@ -196,7 +226,9 @@ def require_admin_token(fn):
 
 
 @app.before_request
-def log_request():
+def prepare_request_log():
+    g._pending_log = None
+
     # Skip logging for CORS preflight
     if request.method == 'OPTIONS':
         return
@@ -210,24 +242,33 @@ def log_request():
     ):
         return
 
-    log_entry = {
-        "ip_address": request.headers.get("X-Forwarded-For", request.remote_addr),
+    g._pending_log = {
+        "ip_address": _resolve_client_ip(),
         "endpoint": request.path,
         "method": request.method,
         "payload": request.get_json(silent=True) or {},
         "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "user_agent": request.headers.get("User-Agent"),
     }
-    # Fire and forget logging
-    try:
-        logs_collection.insert_one(log_entry)
-    except Exception as e:
-        print(f"Failed to log request: {e}", flush=True)
+
+
+@app.after_request
+def persist_request_log(response):
+    log_entry = getattr(g, "_pending_log", None)
+    if log_entry is not None:
+        log_entry["status_code"] = response.status_code
+        # Fire and forget logging
+        try:
+            logs_collection.insert_one(log_entry)
+        except Exception as e:
+            print(f"Failed to log request: {e}", flush=True)
+    return response
 
 
 @app.route('/health', methods=['GET'])
 def health():
     return jsonify({"status": "ok"}), 200
+
 
 @app.route('/api/login', methods=['POST'])
 def login():
@@ -239,6 +280,7 @@ def login():
         return jsonify({"status": "success", "message": "Logged in successfully"})
     return jsonify({"status": "failure", "message": "Invalid credentials"}), 401
 
+
 @app.route('/api/payment', methods=['POST'])
 def payment():
     data = request.get_json(silent=True) or {}
@@ -248,10 +290,12 @@ def payment():
         return jsonify({"status": "flagged", "message": "Transaction requires manual review"}), 202
     return jsonify({"status": "success", "message": "Payment processed"}), 200
 
+
 @app.route('/api/add-to-cart', methods=['POST'])
 def add_to_cart():
     time.sleep(0.05)
     return jsonify({"status": "success", "message": "Item added to cart"}), 200
+
 
 @app.route('/api/dashboard', methods=['GET'])
 def get_dashboard():
@@ -279,14 +323,14 @@ def get_dashboard():
                 if value.tzinfo is None:
                     value = value.replace(tzinfo=datetime.timezone.utc)
                 a[field] = value.isoformat()
-    
+
     since_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
     logs = list(logs_collection.find({"timestamp": {"$gte": since_time}}))
-    
+
     anomalies_count = alerts_collection.count_documents({"timestamp": {"$gte": since_time}})
     ips = set()
     reqs_by_bucket = {}
-    
+
     for log in logs:
         ips.add(log.get('ip_address'))
         t = log.get('timestamp')
@@ -297,13 +341,13 @@ def get_dashboard():
             floored_minute = local_t.minute - (local_t.minute % bucket_minutes)
             bucket_time = local_t.replace(minute=floored_minute, second=0, microsecond=0)
             reqs_by_bucket[bucket_time] = reqs_by_bucket.get(bucket_time, 0) + 1
-            
+
     label_format = '%H:%M' if hours <= 5 else '%d %b %H:%M'
     chart_data = [
         {"time": bucket.strftime(label_format), "reqs": count}
         for bucket, count in sorted(reqs_by_bucket.items())
     ]
-    
+
     return jsonify({
         "stats": {
             "requests": len(logs),
@@ -315,25 +359,35 @@ def get_dashboard():
         "window": window,
     })
 
+
 @app.route('/api/explain/<alert_id>', methods=['GET'])
 def explain_anomaly(alert_id):
     try:
         alert = alerts_collection.find_one({"_id": ObjectId(alert_id)})
     except Exception:
         alert = alerts_collection.find_one({"id": alert_id})
-        
+
     if not alert:
         return jsonify({"insight": "Alert not found or already dismissed."}), 404
-        
+
     ip = alert.get("ip_address", "Unknown IP")
     reason = alert.get("reason", "")
-    
+    features = alert.get("features") or {}
+    feature_context = ""
+    if features:
+        feature_context = (
+            f" 60s window metrics: {features.get('request_count')} requests, "
+            f"{features.get('unique_endpoints')} unique endpoints, "
+            f"{round(float(features.get('failed_request_ratio', 0)) * 100, 1)}% failed, "
+            f"inter-arrival std {features.get('inter_arrival_std')}s."
+        )
+
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return jsonify({"insight": f"Sentinel detected an attack from {ip} because of {reason}. To see real AI analysis, you must set GEMINI_API_KEY environment variable running the backend."})
-        
+
     prompt = (
-        f"You are a cybersecurity expert analyzing API traffic. We flagged an IP '{ip}' for '{reason}'. "
+        f"You are a cybersecurity expert analyzing API traffic. We flagged an IP '{ip}' for '{reason}'.{feature_context} "
         "Explain why this exact behavior is dangerous and what type of attack it signifies in 2 short actionable sentences."
     )
 
@@ -369,7 +423,7 @@ def explain_anomaly(alert_id):
             )
         else:
             insight = f"Failed to generate insight via AI: {last_error or 'Unknown error'}"
-              
+
     return jsonify({"insight": insight})
 
 

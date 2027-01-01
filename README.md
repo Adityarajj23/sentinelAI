@@ -79,21 +79,31 @@ SentinelAI monitors API traffic in real-time and surfaces suspicious behavior th
 
 The detector runs automatically inside `backend/app.py` as a daemon thread (invoking `run_detection` from `backend/detector.py`). It can also be executed standalone via `python detector.py` if needed.
 
+### Window & Features
+
+Every detection cycle aggregates logs from the last **60 seconds** (`DETECTION_WINDOW_SECONDS`) and computes 4 per-IP features:
+
+- `request_count`: total requests from that IP in the 60s window
+- `unique_endpoints`: number of distinct endpoints hit
+- `failed_request_ratio`: fraction of responses with HTTP `status_code >= 400` (logged via `@app.after_request`)
+- `inter_arrival_std`: population standard deviation (seconds) of time gaps between consecutive requests
+
 ### Rule-Based Detection
 
-- **Threshold**: IPs exceeding 50 requests/hour (`REQUEST_RATE_THRESHOLD`) are flagged as high-rate abuse
-- **Window**: Last 1-hour sliding window
+- **Threshold**: IPs exceeding `REQUEST_RATE_THRESHOLD_PER_MINUTE` (default `50` req/min; falls back to `REQUEST_RATE_THRESHOLD`) are flagged as high-rate abuse
+- **Window**: Last 60-second sliding window
 - **Dedup**: Same IP + reason suppressed for 5 minutes to reduce noise
 
 ### Machine Learning Detection
 
-- **Algorithm**: Isolation Forest (unsupervised outlier detection)
-- **Features**:
-  - `request_count`: requests per IP in the window
-  - `unique_endpoints`: number of distinct endpoints accessed by that IP
-- **Activation**: Requires ≥3 unique IPs in the dataset
-- **Contamination**: 0.1 (expects up to ~10% anomalies)
-- **Rationale**: Captures IPs with unusual combinations of volume + endpoint diversity not caught by rules alone
+- **Algorithm**: Isolation Forest (`n_estimators=100`, `contamination=0.02`)
+- **Baseline Training**: Trained once at startup on a generated baseline of 300 normal IPs (quiet 1–2 req/min users and active multi-endpoint browsers) using the exact same feature pipeline
+- **Live Scoring**: Scores every active IP in the 60s window individually (no minimum IP count needed) and stores the feature snapshot and anomaly score on each alert
+
+### Trusted Client IP Handling
+
+- Comma-separated `X-Forwarded-For` lists are parsed safely and validated with `ipaddress.ip_address`.
+- `X-Forwarded-For` is trusted **only** for in-process simulator requests marked with WSGI environ key `sentinel.simulator` (unforgeable over HTTP); external requests use `request.remote_addr`.
 
 ### Alert Augmentation
 
@@ -110,14 +120,55 @@ On startup, the backend ensures a MongoDB TTL index on `api_logs.timestamp` with
 
 ---
 
+## Evaluation & Testing
+
+`backend/evaluate.py` benchmarks the detector offline (no server or MongoDB required) by training `IsolationForest` on a normal baseline (`TRAIN_SEED=42`, 300 IPs) and evaluating on a separate labelled dataset (`TEST_SEED=1337`, 185 IPs: 120 normal, 20 busy-but-honest, 15 flood, 15 endpoint scan, 15 slow brute force):
+
+```powershell
+cd backend
+.\venv\Scripts\activate
+python evaluate.py
+```
+
+| Strategy | Precision | Recall | FPR | TP / FP / TN / FN |
+|----------|-----------|--------|-----|-------------------|
+| **Rule only** (`>50 req/min`) | 100.0% | 33.3% | 0.0% | 15 / 0 / 140 / 30 |
+| **Isolation Forest only** | 100.0% | 100.0% | 0.0% | 45 / 0 / 140 / 0 |
+| **Combined (Rule OR IF)** | 100.0% | 100.0% | 0.0% | 45 / 0 / 140 / 0 |
+
+| Traffic Category | Total | Rule | IF | Combined |
+|------------------|-------|------|----|----------|
+| `normal` | 120 | 0 | 0 | 0 |
+| `busy_honest` (`20–45 req/min`) | 20 | 0 | 0 | 0 |
+| `flood` (`60–140 req/min`) | 15 | 15 | 15 | 15 |
+| `endpoint_scan` (`20–40 req/min`) | 15 | 0 | 15 | 15 |
+| `slow_brute_force` (`12–28 req/min`) | 15 | 0 | 15 | 15 |
+
+> *Note: These results are from a **synthetic** benchmark where traffic profiles are cleaner than production traffic (shared NATs, mobile retries, webhook bursts). The key takeaway is that rule-based limits alone miss low-rate `endpoint_scan` and `slow_brute_force` attacks, while the baseline-trained Isolation Forest catches them without flagging busy honest users.*
+
+### Running Unit Tests
+
+```powershell
+cd backend
+.\venv\Scripts\activate
+pip install -r requirements-dev.txt
+python -m pytest tests -v
+```
+
+---
+
 ## Project Structure
 
 ```
 .
 ├── backend/
 │   ├── app.py                 # Flask API, detector daemon thread, 30s demo runner, TTL index
-│   ├── detector.py            # Rule-based + Isolation Forest anomaly detection logic
-│   ├── requirements.txt       # Python dependencies (including gunicorn)
+│   ├── detector.py            # Rule-based + baseline Isolation Forest detection logic
+│   ├── evaluate.py            # Offline labelled evaluation benchmark (no server needed)
+│   ├── tests/
+│   │   └── test_detector.py   # Pytest unit & integration tests for detector
+│   ├── requirements.txt       # Production Python dependencies (including gunicorn)
+│   ├── requirements-dev.txt   # Dev/test dependencies (pytest)
 │   └── .env.example           # Template env file
 ├── frontend/
 │   ├── src/
@@ -259,10 +310,12 @@ DEMO_ADMIN_TOKEN=your-server-side-admin-token
 
 # Detection
 DETECTION_INTERVAL_SECONDS=10
-REQUEST_RATE_THRESHOLD=50
+DETECTION_WINDOW_SECONDS=60
+REQUEST_RATE_THRESHOLD_PER_MINUTE=50
 
 # Optional AI
 GEMINI_API_KEY=your-gemini-api-key
+GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
 ### Frontend (`.env`)
@@ -320,7 +373,7 @@ Env vars:
 
 ### Short-Term
 
-1. **Testing**: Add pytest for backend routes, auth checks, and detector logic
+1. **Testing**: Expand pytest coverage to Flask routes and admin auth checks (detector tests included)
 2. **Additional Indexing**: Add MongoDB indexes on `ip_address` and `api_alerts.timestamp` for query performance
 3. **Caching**: Redis layer for high-frequency dashboard refreshes
 4. **Metrics**: Prometheus + Grafana for system-level observability
