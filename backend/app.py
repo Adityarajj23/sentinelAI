@@ -1,5 +1,8 @@
 import datetime
+import hmac
 import os
+import random
+import threading
 import time
 from functools import wraps
 
@@ -10,82 +13,187 @@ from google import genai
 from bson.objectid import ObjectId
 from pymongo import MongoClient
 
+from detector import DETECTION_INTERVAL_SECONDS, run_detection
+
 load_dotenv()
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "sentinel_db")
-FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+FRONTEND_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",")
+    if origin.strip()
+]
 BACKEND_PORT = int(os.getenv("BACKEND_PORT", "5000"))
 FLASK_DEBUG = os.getenv("FLASK_DEBUG", "false").lower() == "true"
 DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() == "true"
 DEMO_ADMIN_TOKEN = os.getenv("DEMO_ADMIN_TOKEN", "")
-SIM_CONTROL_ID = os.getenv("SIM_CONTROL_ID", "default")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+API_LOG_TTL_SECONDS = 24 * 60 * 60  # 24 hours
+DEMO_DURATION_SECONDS = 30
+DEMO_ATTACK_DELAY_SECONDS = 4
 
 app = Flask(__name__)
-CORS(app, resources={r"/api/*": {"origins": [FRONTEND_ORIGIN]}})
+CORS(app, resources={r"/api/*": {"origins": FRONTEND_ORIGINS}})
 
 # MongoDB connection
 client = MongoClient(MONGO_URI)
 db = client[MONGO_DB_NAME]
 logs_collection = db["api_logs"]
 alerts_collection = db["api_alerts"]
-sim_control_collection = db["simulator_control"]
+
+# In-memory state for the single-flight 30s demo runner
+_demo_lock = threading.Lock()
+_demo_state = {
+    "running": False,
+    "started_at": None,
+    "ends_at": None,
+    "last_finished_at": None,
+    "normal_count": 0,
+    "attack_count": 0,
+}
+
+# Guard for starting the detector daemon thread once per worker process
+_startup_lock = threading.Lock()
+_detector_started = False
 
 
-def _control_projection(doc):
-    if not doc:
-        return {
-            "control_id": SIM_CONTROL_ID,
-            "running": False,
-            "attack_enabled": False,
-            "normal_workers": 3,
-            "normal_min_delay": 1.0,
-            "normal_max_delay": 3.0,
-            "attack_interval": 0.1,
-            "updated_at": datetime.datetime.now(datetime.timezone.utc),
-        }
+def ensure_indexes():
+    try:
+        logs_collection.create_index("timestamp", expireAfterSeconds=API_LOG_TTL_SECONDS)
+    except Exception as e:
+        print(f"Warning: failed to ensure TTL index on api_logs: {e}", flush=True)
 
-    doc.pop("_id", None)
+
+def _detector_loop():
+    while True:
+        try:
+            run_detection(logs_collection=logs_collection, alerts_collection=alerts_collection)
+        except Exception as e:
+            print(f"Detector thread error: {e}", flush=True)
+        time.sleep(DETECTION_INTERVAL_SECONDS)
+
+
+def start_detector_thread():
+    global _detector_started
+    with _startup_lock:
+        if _detector_started:
+            return
+        thread = threading.Thread(target=_detector_loop, name="sentinel-detector", daemon=True)
+        thread.start()
+        _detector_started = True
+
+
+def _build_demo_status_snapshot_locked():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    running = bool(_demo_state["running"])
+    started_at = _demo_state["started_at"]
+    ends_at = _demo_state["ends_at"]
+    last_finished_at = _demo_state["last_finished_at"]
+    normal_count = _demo_state["normal_count"]
+    attack_count = _demo_state["attack_count"]
+
+    remaining_seconds = 0
+    if running and ends_at is not None:
+        remaining_seconds = max(0, int((ends_at - now).total_seconds() + 0.999))
+
     return {
-        "control_id": doc.get("control_id", SIM_CONTROL_ID),
-        "running": bool(doc.get("running", False)),
-        "attack_enabled": bool(doc.get("attack_enabled", False)),
-        "normal_workers": int(doc.get("normal_workers", 3)),
-        "normal_min_delay": float(doc.get("normal_min_delay", 1.0)),
-        "normal_max_delay": float(doc.get("normal_max_delay", 3.0)),
-        "attack_interval": float(doc.get("attack_interval", 0.1)),
-        "updated_at": doc.get("updated_at"),
+        "running": running,
+        "duration_seconds": DEMO_DURATION_SECONDS,
+        "remaining_seconds": remaining_seconds,
+        "started_at": started_at.isoformat() if started_at else None,
+        "ends_at": ends_at.isoformat() if ends_at else None,
+        "last_finished_at": last_finished_at.isoformat() if last_finished_at else None,
+        "normal_count": normal_count,
+        "attack_count": attack_count,
     }
 
 
-def get_or_create_control_state():
-    doc = sim_control_collection.find_one({"control_id": SIM_CONTROL_ID})
-    if doc:
-        return _control_projection(doc)
-
-    initial = _control_projection(None)
-    sim_control_collection.update_one(
-        {"control_id": SIM_CONTROL_ID},
-        {"$setOnInsert": initial},
-        upsert=True,
-    )
-    return get_or_create_control_state()
+def _get_demo_status_snapshot():
+    with _demo_lock:
+        return _build_demo_status_snapshot_locked()
 
 
-def require_demo_admin(fn):
+def _run_demo_traffic(duration_seconds):
+    normal_ips = ["192.168.1.10", "10.0.0.5", "172.16.0.2"]
+    attacker_ip = "99.99.99.99"
+    normal_endpoints = [
+        ("/api/login", lambda: {"username": random.choice(["admin", "user1", "user2"])}),
+        ("/api/payment", lambda: {"amount": random.randint(10, 500)}),
+        ("/api/add-to-cart", lambda: {"item_id": random.randint(1, 100)}),
+    ]
+
+    start = time.monotonic()
+    deadline = start + duration_seconds
+    next_normal = start
+    next_attack = start + DEMO_ATTACK_DELAY_SECONDS
+
+    try:
+        with app.test_client() as test_client:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+
+                did_work = False
+
+                if now >= next_normal:
+                    ip = random.choice(normal_ips)
+                    endpoint, payload_gen = random.choice(normal_endpoints)
+                    try:
+                        test_client.post(
+                            endpoint,
+                            json=payload_gen(),
+                            headers={"X-Forwarded-For": ip, "User-Agent": "SentinelDemo/1.0"},
+                        )
+                        with _demo_lock:
+                            _demo_state["normal_count"] += 1
+                    except Exception as e:
+                        print(f"Demo normal request error: {e}", flush=True)
+                    next_normal = time.monotonic() + random.uniform(0.8, 1.5)
+                    did_work = True
+
+                now = time.monotonic()
+                if now < deadline and now >= next_attack:
+                    try:
+                        test_client.post(
+                            "/api/login",
+                            json={"username": "admin"},
+                            headers={"X-Forwarded-For": attacker_ip, "User-Agent": "SentinelDemoAttack/1.0"},
+                        )
+                        with _demo_lock:
+                            _demo_state["attack_count"] += 1
+                    except Exception as e:
+                        print(f"Demo attack request error: {e}", flush=True)
+                    next_attack = time.monotonic() + 0.05
+                    did_work = True
+
+                if not did_work:
+                    next_wake = min(next_normal, next_attack, deadline)
+                    sleep_for = max(0.01, min(0.1, next_wake - time.monotonic()))
+                    time.sleep(sleep_for)
+    except Exception as e:
+        print(f"Demo runner thread error: {e}", flush=True)
+    finally:
+        with _demo_lock:
+            _demo_state["running"] = False
+            _demo_state["last_finished_at"] = datetime.datetime.now(datetime.timezone.utc)
+
+
+def require_admin_token(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not DEMO_MODE:
-            return jsonify({"error": "Demo controls are disabled."}), 403
         if not DEMO_ADMIN_TOKEN:
-            return jsonify({"error": "Demo admin token is not configured on server."}), 503
+            return jsonify({"error": "Admin token is not configured on server."}), 503
 
         provided = request.headers.get("X-Admin-Token", "")
-        if provided != DEMO_ADMIN_TOKEN:
-            return jsonify({"error": "Unauthorized demo control access."}), 401
+        if not provided or not hmac.compare_digest(provided, DEMO_ADMIN_TOKEN):
+            return jsonify({"error": "Unauthorized alert status update."}), 401
         return fn(*args, **kwargs)
 
     return wrapper
+
 
 @app.before_request
 def log_request():
@@ -93,10 +201,15 @@ def log_request():
     if request.method == 'OPTIONS':
         return
 
-    # Skip self-referential dashboard/control traffic so the graph only tracks simulated API activity.
-    if request.path.startswith('/api/dashboard') or request.path.startswith('/api/explain') or request.path.startswith('/api/demo/'):
+    # Skip health checks and self-referential dashboard/control traffic so the graph only tracks API activity.
+    if (
+        request.path == '/health'
+        or request.path.startswith('/api/dashboard')
+        or request.path.startswith('/api/explain')
+        or request.path.startswith('/api/demo/')
+    ):
         return
-        
+
     log_entry = {
         "ip_address": request.headers.get("X-Forwarded-For", request.remote_addr),
         "endpoint": request.path,
@@ -109,7 +222,12 @@ def log_request():
     try:
         logs_collection.insert_one(log_entry)
     except Exception as e:
-        print(f"Failed to log request: {e}")
+        print(f"Failed to log request: {e}", flush=True)
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({"status": "ok"}), 200
 
 @app.route('/api/login', methods=['POST'])
 def login():
@@ -155,6 +273,12 @@ def get_dashboard():
     alerts = list(alerts_collection.find().sort("timestamp", -1).limit(20))
     for a in alerts:
         a['_id'] = str(a['_id'])
+        for field in ('timestamp', 'updated_at'):
+            value = a.get(field)
+            if isinstance(value, datetime.datetime):
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=datetime.timezone.utc)
+                a[field] = value.isoformat()
     
     since_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
     logs = list(logs_collection.find({"timestamp": {"$gte": since_time}}))
@@ -221,7 +345,7 @@ def explain_anomaly(alert_id):
         try:
             client = genai.Client(api_key=api_key)
             response = client.models.generate_content(
-                model='gemini-2.5-flash',
+                model=GEMINI_MODEL,
                 contents=prompt,
             )
             insight = (response.text or "").strip()
@@ -261,6 +385,7 @@ def find_alert_by_id(alert_id):
 
 
 @app.route('/api/alerts/<alert_id>/status', methods=['PATCH'])
+@require_admin_token
 def update_alert_status(alert_id):
     payload = request.get_json(silent=True) or {}
     status = str(payload.get('status', '')).strip().lower()
@@ -284,8 +409,15 @@ def update_alert_status(alert_id):
     )
 
     updated_alert = alerts_collection.find_one({'_id': alert['_id']})
-    if updated_alert and '_id' in updated_alert:
-        updated_alert['_id'] = str(updated_alert['_id'])
+    if updated_alert:
+        if '_id' in updated_alert:
+            updated_alert['_id'] = str(updated_alert['_id'])
+        for field in ('timestamp', 'updated_at'):
+            value = updated_alert.get(field)
+            if isinstance(value, datetime.datetime):
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=datetime.timezone.utc)
+                updated_alert[field] = value.isoformat()
 
     return jsonify({
         'status': 'updated',
@@ -295,76 +427,57 @@ def update_alert_status(alert_id):
 
 @app.route('/api/demo/status', methods=['GET'])
 def demo_status():
-    state = get_or_create_control_state()
-    updated_at = state.get("updated_at")
-    if hasattr(updated_at, "isoformat"):
-        state["updated_at"] = updated_at.isoformat()
-
     return jsonify({
         "demo_mode": DEMO_MODE,
-        "state": state,
+        "state": _get_demo_status_snapshot(),
     })
 
 
-@app.route('/api/demo/start', methods=['POST'])
-@require_demo_admin
-def demo_start():
-    sim_control_collection.update_one(
-        {"control_id": SIM_CONTROL_ID},
-        {
-            "$set": {
-                "running": True,
-                "updated_at": datetime.datetime.now(datetime.timezone.utc),
-            },
-            "$setOnInsert": {"control_id": SIM_CONTROL_ID},
-        },
-        upsert=True,
-    )
-    return jsonify({"status": "started", "message": "Simulator marked as running."})
+@app.route('/api/demo/run', methods=['POST'])
+def demo_run():
+    if not DEMO_MODE:
+        return jsonify({"error": "Demo mode is disabled."}), 403
 
+    with _demo_lock:
+        if _demo_state["running"]:
+            return jsonify({
+                "error": "A demo run is already in progress.",
+                "state": _build_demo_status_snapshot_locked(),
+            }), 409
 
-@app.route('/api/demo/stop', methods=['POST'])
-@require_demo_admin
-def demo_stop():
-    sim_control_collection.update_one(
-        {"control_id": SIM_CONTROL_ID},
-        {
-            "$set": {
-                "running": False,
-                "attack_enabled": False,
-                "updated_at": datetime.datetime.now(datetime.timezone.utc),
-            },
-            "$setOnInsert": {"control_id": SIM_CONTROL_ID},
-        },
-        upsert=True,
-    )
-    return jsonify({"status": "stopped", "message": "Simulator marked as stopped."})
+        started_at = datetime.datetime.now(datetime.timezone.utc)
+        ends_at = started_at + datetime.timedelta(seconds=DEMO_DURATION_SECONDS)
+        _demo_state["running"] = True
+        _demo_state["started_at"] = started_at
+        _demo_state["ends_at"] = ends_at
+        _demo_state["normal_count"] = 0
+        _demo_state["attack_count"] = 0
 
+        thread = threading.Thread(
+            target=_run_demo_traffic,
+            args=(DEMO_DURATION_SECONDS,),
+            name="sentinel-demo-runner",
+            daemon=True,
+        )
+        thread.start()
+        snapshot = _build_demo_status_snapshot_locked()
 
-@app.route('/api/demo/attack', methods=['POST'])
-@require_demo_admin
-def demo_attack_toggle():
-    payload = request.get_json(silent=True) or {}
-    enabled = bool(payload.get("enabled", False))
-
-    sim_control_collection.update_one(
-        {"control_id": SIM_CONTROL_ID},
-        {
-            "$set": {
-                "attack_enabled": enabled,
-                "updated_at": datetime.datetime.now(datetime.timezone.utc),
-            },
-            "$setOnInsert": {
-                "control_id": SIM_CONTROL_ID,
-                "running": False,
-            },
-        },
-        upsert=True,
-    )
     return jsonify({
-        "status": "updated",
-        "message": "Attack traffic enabled." if enabled else "Attack traffic disabled.",
-    })
+        "status": "started",
+        "message": f"Demo traffic started for {DEMO_DURATION_SECONDS} seconds.",
+        "duration_seconds": DEMO_DURATION_SECONDS,
+        "state": snapshot,
+    }), 202
+
+
+def _init_background_services():
+    ensure_indexes()
+    start_detector_thread()
+
+
+if not FLASK_DEBUG or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    _init_background_services()
+
 
 if __name__ == '__main__':
     app.run(port=BACKEND_PORT, debug=FLASK_DEBUG)

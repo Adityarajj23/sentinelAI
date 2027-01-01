@@ -15,14 +15,28 @@ MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "sentinel_db")
 DETECTION_INTERVAL_SECONDS = int(os.getenv("DETECTION_INTERVAL_SECONDS", "10"))
 REQUEST_RATE_THRESHOLD = int(os.getenv("REQUEST_RATE_THRESHOLD", "50"))
 
-client = MongoClient(MONGO_URI)
-db = client[MONGO_DB_NAME]
-logs_collection = db["api_logs"]
-alerts_collection = db["api_alerts"]
+_default_client = None
+_default_logs_collection = None
+_default_alerts_collection = None
 
 
-def run_detection():
-    print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Running anomaly detection...")
+def _get_default_collections():
+    global _default_client, _default_logs_collection, _default_alerts_collection
+    if _default_client is None:
+        _default_client = MongoClient(MONGO_URI)
+        db = _default_client[MONGO_DB_NAME]
+        _default_logs_collection = db["api_logs"]
+        _default_alerts_collection = db["api_alerts"]
+    return _default_logs_collection, _default_alerts_collection
+
+
+def run_detection(logs_collection=None, alerts_collection=None):
+    if logs_collection is None or alerts_collection is None:
+        default_logs, default_alerts = _get_default_collections()
+        logs_collection = logs_collection if logs_collection is not None else default_logs
+        alerts_collection = alerts_collection if alerts_collection is not None else default_alerts
+
+    print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Running anomaly detection...", flush=True)
     one_hour_ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
     logs = list(logs_collection.find({"timestamp": {"$gte": one_hour_ago}}))
 
@@ -44,6 +58,7 @@ def run_detection():
             f"High request rate detected (>{REQUEST_RATE_THRESHOLD} req/hr).",
             severity="high",
             confidence=95,
+            alerts_collection=alerts_collection,
         )
 
     if len(ip_stats) >= 3:
@@ -59,10 +74,14 @@ def run_detection():
                 "Isolation Forest detected unusual traffic pattern.",
                 severity="medium",
                 confidence=72,
+                alerts_collection=alerts_collection,
             )
 
 
-def create_alert(ip, alert_type, reason, severity="medium", confidence=70):
+def create_alert(ip, alert_type, reason, severity="medium", confidence=70, alerts_collection=None):
+    if alerts_collection is None:
+        _, alerts_collection = _get_default_collections()
+
     five_mins_ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
     recent_alert = alerts_collection.find_one({
         "ip_address": ip,
@@ -70,7 +89,7 @@ def create_alert(ip, alert_type, reason, severity="medium", confidence=70):
         "timestamp": {"$gte": five_mins_ago},
     })
     if not recent_alert:
-        print(f"ALERT: {ip} - {reason}")
+        print(f"ALERT: {ip} - {reason}", flush=True)
         alerts_collection.insert_one({
             "id": str(uuid.uuid4()),
             "ip_address": ip,
@@ -85,6 +104,10 @@ def create_alert(ip, alert_type, reason, severity="medium", confidence=70):
 
 
 if __name__ == "__main__":
+    logs_col, alerts_col = _get_default_collections()
     while True:
-        run_detection()
+        try:
+            run_detection(logs_col, alerts_col)
+        except Exception as e:
+            print(f"Detection loop error: {e}", flush=True)
         time.sleep(DETECTION_INTERVAL_SECONDS)

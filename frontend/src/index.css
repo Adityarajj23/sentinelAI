@@ -224,7 +224,9 @@ body {
 }
 
 .token-input {
-  flex: 1 1 280px;
+  flex: 1 1 160px;
+  min-width: 0;
+  width: auto;
 }
 
 .token-input:focus,
@@ -435,6 +437,13 @@ body {
 .alert-meta-chip {
   color: var(--text-secondary);
   background: rgba(255, 255, 255, 0.06);
+}
+
+.alert-time-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: 'JetBrains Mono', monospace;
 }
 
 .btn-insight {

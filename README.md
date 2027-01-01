@@ -22,10 +22,10 @@ A full-stack security monitoring system that detects anomalous API traffic patte
 SentinelAI monitors API traffic in real-time and surfaces suspicious behavior through:
 
 1. **Hybrid Anomaly Detection**: Combines rule-based thresholds with unsupervised machine learning (Isolation Forest)
-2. **Distributed Architecture**: Separate services for API ingestion, detection, traffic simulation, and visualization
-3. **MongoDB-Backed State**: Persistent logs, alerts, and remote control state
+2. **Single-Process Backend**: One Gunicorn process (`1 worker, 8 threads`) serves the Flask API, runs the anomaly detector daemon thread, and hosts a built-in 30-second demo traffic generator
+3. **MongoDB-Backed State**: Persistent alerts and auto-expiring API logs (24-hour TTL index on `api_logs`)
 4. **AI-Powered Explanations**: Generates human-readable incident summaries via Gemini API with graceful degradation
-5. **Remote Control**: Manage traffic generation and attack simulation directly from the dashboard UI
+5. **One-Click Demo & Protected Triage**: Anyone can trigger a 30-second normal + attack traffic burst without a token, while alert status updates require a server-side admin token
 
 ---
 
@@ -35,50 +35,29 @@ SentinelAI monitors API traffic in real-time and surfaces suspicious behavior th
 ┌─────────────────────────────────────────────────────────┐
 │                    React Frontend (Vite)                │
 │  - Real-time dashboard with Recharts visualization      │
-│  - Admin-controlled traffic generation                  │
-│  - Alert drill-down and incident explanation            │
+│  - One-click "Run 30s Demo" button (no token needed)    │
+│  - Alert triage (runtime admin token for status edits)  │
 └──────────────────────┬──────────────────────────────────┘
-                       │ HTTP Polling (5s)
+                       │ HTTP Polling (5s dashboard / 2s demo active)
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│              Flask API Server (Web Service)             │
-│  - Request logging middleware                           │
-│  - Dashboard aggregation endpoint (/api/dashboard)      │
-│  - AI explanation endpoint (/api/explain/:id)           │
-│  - Demo control endpoints (/api/demo/*)                │
+│     Flask API Server (Gunicorn: 1 worker, 8 threads)    │
+│  - Request logging middleware (skips /health & control) │
+│  - GET  /health (unlogged liveness check)               │
+│  - GET  /api/dashboard (1h / 5h / 24h windows)          │
+│  - GET  /api/explain/:id (Gemini + fallback)            │
+│  - PATCH /api/alerts/:id/status (X-Admin-Token required)│
+│  - POST /api/demo/run (30s background traffic thread)   │
+│  - GET  /api/demo/status (in-memory run status)         │
+│  - Daemon thread: detector loop (every 10s by default)  │
 └──────────────────────┬──────────────────────────────────┘
-          │            │            │
-          │ Write       │ Read       │ Write control state
-          ▼            ▼            ▼
+                       │ Read / Write
+                       ▼
 ┌─────────────────────────────────────────────────────────┐
-│                    MongoDB Atlas                         │
-│  Collections: api_logs, api_alerts, simulator_control   │
-└────────────────┬─────────────────────────────────────────┘
-         ▲       │       ▲
-         │       │       │
-(polls   │       │       │ (reads)
- logs)   │       │       │
-         │       ▼       │
-    ┌────────────────────────┐
-    │ Detector Worker        │
-    │ (background process)   │
-    │                        │
-    │ - Reads logs (1h window)
-    │ - Runs rule engine     │
-    │ - Runs ML (IF)         │
-    │ - Writes alerts        │
-    └────────────────────────┘
-
-    ┌────────────────────────┐
-    │ Simulator Worker       │
-    │ (background process)   │
-    │                        │
-    │ - Polls control state  │
-    │ - Generates normal IP  │
-    │   traffic              │
-    │ - Generates attacker   │
-    │   traffic (toggle)     │
-    └────────────────────────┘
+│                     MongoDB Atlas                        │
+│  - api_logs   (TTL index on timestamp: 24h expiry)      │
+│  - api_alerts (detected Rule-based & ML-based alerts)   │
+└─────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -88,19 +67,21 @@ SentinelAI monitors API traffic in real-time and surfaces suspicious behavior th
 | Layer | Technology | Purpose |
 |-------|-----------|---------|
 | **Frontend** | React 19, Vite, Recharts, Lucide React | Dashboard & visualization |
-| **Backend** | Flask 3.0, Flask-CORS, python-dotenv | API server, middleware, secrets |
-| **Data** | MongoDB 4.5, PyMongo | Logs, alerts, control state storage |
-| **ML** | pandas 2.1, scikit-learn (Isolation Forest) | Anomaly detection |
-| **AI** | Google Gemini API | Natural language explanations (optional) |
-| **Deployment** | Render(Main server) + Railway(Background Workers), Vercel | Cloud hosting |
+| **Backend** | Flask 3.0, Flask-CORS, Gunicorn, python-dotenv | Single-process API server, daemon detector, demo runner |
+| **Data** | MongoDB, PyMongo | Auto-expiring logs (24h TTL) and alert storage |
+| **ML** | pandas 2.2, scikit-learn (Isolation Forest) | Anomaly detection |
+| **AI** | Google Gemini API (`google-genai`) | Natural language explanations (optional) |
+| **Deployment** | Render (1 Web Service), Vercel | Cloud hosting |
 
 ---
 
 ## Detection Engine
 
+The detector runs automatically inside `backend/app.py` as a daemon thread (invoking `run_detection` from `backend/detector.py`). It can also be executed standalone via `python detector.py` if needed.
+
 ### Rule-Based Detection
 
-- **Threshold**: IPs exceeding 50 requests/hour are flagged as high-rate abuse
+- **Threshold**: IPs exceeding 50 requests/hour (`REQUEST_RATE_THRESHOLD`) are flagged as high-rate abuse
 - **Window**: Last 1-hour sliding window
 - **Dedup**: Same IP + reason suppressed for 5 minutes to reduce noise
 
@@ -116,12 +97,16 @@ SentinelAI monitors API traffic in real-time and surfaces suspicious behavior th
 
 ### Alert Augmentation
 
-When an alert is clicked, the backend:
+When an alert's **Explain Anomaly** button is clicked, the backend:
 
 1. Tries to call Gemini API with alert context (IP + reason)
-2. If Gemini is overloaded (503), retries up to 3 times with exponential backoff
+2. If Gemini is overloaded (503), retries up to 3 times with backoff
 3. Falls back to a templated explanation if all attempts fail
 4. Returns insight text to the UI
+
+### Data Retention
+
+On startup, the backend ensures a MongoDB TTL index on `api_logs.timestamp` with `expireAfterSeconds: 86400` so API logs automatically expire after 24 hours.
 
 ---
 
@@ -130,10 +115,9 @@ When an alert is clicked, the backend:
 ```
 .
 ├── backend/
-│   ├── app.py                 # Flask API, logging middleware, endpoints
-│   ├── detector.py            # Anomaly detection loop
-│   ├── simulator.py           # Traffic generator with remote control
-│   ├── requirements.txt        # Python dependencies
+│   ├── app.py                 # Flask API, detector daemon thread, 30s demo runner, TTL index
+│   ├── detector.py            # Rule-based + Isolation Forest anomaly detection logic
+│   ├── requirements.txt       # Python dependencies (including gunicorn)
 │   └── .env.example           # Template env file
 ├── frontend/
 │   ├── src/
@@ -157,7 +141,7 @@ When an alert is clicked, the backend:
 
 - Python 3.10+ (with venv support)
 - Node.js 18+ (with npm)
-- MongoDB running locally on `mongodb://localhost:27017/` (or configure MONGO_URI)
+- MongoDB running locally on `mongodb://localhost:27017/` (or configure `MONGO_URI`)
 
 ### Setup
 
@@ -188,11 +172,11 @@ Copy-Item .env.example .env
 # Edit .env with VITE_API_BASE_URL=http://localhost:5000
 ```
 
-### Running All Services
+### Running Locally
 
-Open 4 terminals in the workspace root:
+You only need **2 terminals** (the detector daemon thread and demo traffic runner are built into the backend):
 
-**Terminal 1: Flask API**
+**Terminal 1: Backend (API + Detector Daemon Thread)**
 
 ```powershell
 cd backend
@@ -200,36 +184,28 @@ cd backend
 python app.py
 ```
 
-**Terminal 2: Detector**
+*(On Linux/macOS or in production, run with Gunicorn: `gunicorn --workers 1 --threads 8 --bind 0.0.0.0:5000 app:app`)*
 
-```powershell
-cd backend
-.\venv\Scripts\activate
-python detector.py
-```
-
-**Terminal 3: Simulator (with remote control)**
-
-```powershell
-cd backend
-.\venv\Scripts\activate
-python simulator.py --base-url http://localhost:5000/api --mongo-uri mongodb://localhost:27017/ --mongo-db sentinel_db --control-id default --disable-attack
-```
-
-**Terminal 4: Frontend**
+**Terminal 2: Frontend**
 
 ```powershell
 cd frontend
 npm run dev
 ```
 
-Open http://localhost:5173 in your browser.
+Open http://localhost:5173 in your browser and click **Run 30s Demo** to generate normal and attack traffic.
 
 ---
 
 ## API Endpoints
 
-### Traffic Simulation
+### Health
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/health` | Lightweight liveness check (`{"status": "ok"}`); excluded from `api_logs` |
+
+### Traffic Endpoints (Logged)
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
@@ -241,25 +217,29 @@ Open http://localhost:5173 in your browser.
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/dashboard` | Aggregated stats, chart, and recent alerts |
+| GET | `/api/dashboard` | Aggregated stats, chart (`?window=1h\|5h\|24h`), and latest 20 alerts |
 | GET | `/api/explain/<alert_id>` | Gemini-generated or fallback explanation |
 
-### Admin Demo Control
+### Demo Traffic (No Token Required)
 
-*Requires header: `X-Admin-Token: <DEMO_ADMIN_TOKEN>`*
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/demo/status` | Live in-memory demo status (`running`, `remaining_seconds`, counts) |
+| POST | `/api/demo/run` | Starts a 30-second background thread generating normal + attack traffic (`202` accepted, `409` if a run is already active) |
+
+### Alert Management (Admin Token Required)
+
+*Requires header: `X-Admin-Token: <DEMO_ADMIN_TOKEN>` (validated server-side with constant-time comparison)*
 
 | Method | Endpoint | Body | Purpose |
 |--------|----------|------|---------|
-| GET | `/api/demo/status` | — | Current simulator state |
-| POST | `/api/demo/start` | — | Enable traffic generation |
-| POST | `/api/demo/stop` | — | Stop all traffic |
-| POST | `/api/demo/attack` | `{"enabled": true/false}` | Toggle attack stream |
+| PATCH | `/api/alerts/<alert_id>/status` | `{"status": "new" \| "investigating" \| "resolved"}` | Update alert triage status |
 
 ---
 
 ## Configuration
 
-### Backend (.env)
+### Backend (`.env`)
 
 ```env
 # Database
@@ -273,10 +253,9 @@ FRONTEND_ORIGIN=http://localhost:5173
 BACKEND_PORT=5000
 FLASK_DEBUG=false
 
-# Demo Control
+# Demo & Admin Auth
 DEMO_MODE=true
-DEMO_ADMIN_TOKEN=your-strong-secret-token
-SIM_CONTROL_ID=default
+DEMO_ADMIN_TOKEN=your-server-side-admin-token
 
 # Detection
 DETECTION_INTERVAL_SECONDS=10
@@ -286,11 +265,13 @@ REQUEST_RATE_THRESHOLD=50
 GEMINI_API_KEY=your-gemini-api-key
 ```
 
-### Frontend (.env)
+### Frontend (`.env`)
 
 ```env
 VITE_API_BASE_URL=http://localhost:5000
 ```
+
+> Do not store admin tokens in frontend environment variables. Enter `DEMO_ADMIN_TOKEN` at runtime in the Alert Filters panel only when updating alert status; it is kept in `sessionStorage` for the current browser session.
 
 ---
 
@@ -299,52 +280,29 @@ VITE_API_BASE_URL=http://localhost:5000
 ### Cloud Stack
 
 - **Database**: MongoDB Atlas (free tier available)
-- **Backend**: Render Web Service
-- **Workers**: Render Background Workers (2x)
+- **Backend**: Render Web Service (single service, no separate background workers needed)
 - **Frontend**: Vercel
 
 ### Render Setup
 
-#### Web Service (API)
+#### Web Service (API + Detector Daemon + Demo Runner)
 
 ```
 Root: backend
 Build: pip install -r requirements.txt
-Start: python -m flask --app app run --host 0.0.0.0 --port $PORT
+Start: gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT app:app
+Health Check Path: /health
 ```
+
+> Keep `--workers 1` so only one detector daemon thread and one in-memory demo run lock exist inside the process.
 
 Env vars:
-- MONGO_URI
-- MONGO_DB_NAME
-- FRONTEND_ORIGIN (your Vercel URL)
-- DEMO_MODE=true
-- DEMO_ADMIN_TOKEN=strong-token
-- SIM_CONTROL_ID=default
-- GEMINI_API_KEY (optional)
-
-#### Background Worker 1 (Detector)
-
-```
-Root: backend
-Build: pip install -r requirements.txt
-Start: python detector.py
-```
-
-Env vars:
-- MONGO_URI
-- MONGO_DB_NAME
-
-#### Background Worker 2 (Simulator)
-
-```
-Root: backend
-Build: pip install -r requirements.txt
-Start: python simulator.py --base-url https://YOUR_API.onrender.com/api --mongo-uri "$MONGO_URI" --mongo-db sentinel_db --control-id default --disable-attack
-```
-
-Env vars:
-- MONGO_URI
-- MONGO_DB_NAME
+- `MONGO_URI`
+- `MONGO_DB_NAME`
+- `FRONTEND_ORIGIN` (your Vercel URL)
+- `DEMO_MODE=true`
+- `DEMO_ADMIN_TOKEN` (strong server-side secret used to protect `PATCH /api/alerts/<alert_id>/status`)
+- `GEMINI_API_KEY` (optional)
 
 ### Vercel Frontend
 
@@ -353,8 +311,8 @@ Build: npm run build
 Output: dist
 ```
 
-Env: 
-- VITE_API_BASE_URL=https://YOUR_API.onrender.com
+Env vars:
+- `VITE_API_BASE_URL=https://YOUR_API.onrender.com`
 
 ---
 
@@ -362,26 +320,24 @@ Env:
 
 ### Short-Term
 
-1. **Testing**: Add pytest for backend routes and detector logic
-2. **Indexing**: Add MongoDB indexes on `timestamp`, `ip_address`, and `control_id` for query performance
+1. **Testing**: Add pytest for backend routes, auth checks, and detector logic
+2. **Additional Indexing**: Add MongoDB indexes on `ip_address` and `api_alerts.timestamp` for query performance
 3. **Caching**: Redis layer for high-frequency dashboard refreshes
 4. **Metrics**: Prometheus + Grafana for system-level observability
 
 ### Medium-Term
 
 1. **Auth**: JWT + role-based access control (admin, analyst, viewer)
-2. **Alert Workflows**: Incident lifecycle (triage, investigate, resolve)
-3. **Response Actions**: Auto-block IPs, revoke tokens, send notifications
-4. **Webhook Support**: Integrations with Slack, PagerDuty, Jira
-5. **Real-Time Events**: Replace polling with WebSockets or Server-Sent Events
+2. **Response Actions**: Auto-block IPs, revoke tokens, send notifications
+3. **Webhook Support**: Integrations with Slack, PagerDuty, Jira
+4. **Real-Time Events**: Replace polling with WebSockets or Server-Sent Events
 
 ### Long-Term
 
 1. **Multi-Tenancy**: Tenant isolation for SaaS deployment
 2. **Behavioral Baseline**: Per-user/IP profiles to reduce false positives
 3. **Advanced Models**: Time-series anomaly detection (LSTM, Prophet)
-4. **Compliance**: SOC 2 audit controls, data retention policies
+4. **Compliance**: SOC 2 audit controls, configurable data retention policies
 5. **Performance**: Distributed detector workers, message queues
 
 ---
-

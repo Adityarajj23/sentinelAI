@@ -1,12 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
-import { ShieldAlert, Activity, Cpu, Sparkles, ShieldCheck, Play, Pause, Siren, ChevronDown, ChevronUp, Filter, Settings2, Clock3 } from 'lucide-react';
+import { ShieldAlert, Activity, Cpu, Sparkles, Play, Filter, Clock3, Lock } from 'lucide-react';
 import './index.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
 const OFFLINE_CACHE_KEY = 'sentinel_offline_data';
-const DEMO_TOKEN_KEY = 'sentinel_demo_admin_token';
-const DEMO_TOKEN_FALLBACK = import.meta.env.VITE_DEMO_ADMIN_TOKEN || '';
+const ADMIN_TOKEN_STORAGE_KEY = 'sentinel_admin_token';
 const CHART_WINDOWS = ['1h', '5h', '24h'];
 const WINDOW_META = {
   '1h': { label: 'Last 1 hour', bucket: '1-minute buckets' },
@@ -14,18 +13,39 @@ const WINDOW_META = {
   '24h': { label: 'Last 24 hours', bucket: '15-minute buckets' },
 };
 
+const DEFAULT_DEMO_STATE = {
+  running: false,
+  duration_seconds: 30,
+  remaining_seconds: 0,
+  normal_count: 0,
+  attack_count: 0,
+};
+
+function formatAlertTime(timestamp) {
+  if (!timestamp) return null;
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleString(undefined, {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 function App() {
   const [alerts, setAlerts] = useState([]);
   const [stats, setStats] = useState({ requests: 0, anomalies: 0, activeIps: 0 });
   const [chartData, setChartData] = useState([]);
   const [insightData, setInsightData] = useState({});
   const [isConnected, setIsConnected] = useState(true);
-  const [demoState, setDemoState] = useState({ running: false, attack_enabled: false });
+  const [demoState, setDemoState] = useState(DEFAULT_DEMO_STATE);
   const [demoMode, setDemoMode] = useState(false);
   const [demoMessage, setDemoMessage] = useState('');
-  const [adminTokenInput, setAdminTokenInput] = useState(localStorage.getItem(DEMO_TOKEN_KEY) || DEMO_TOKEN_FALLBACK || '');
   const [controlBusy, setControlBusy] = useState(false);
-  const [demoPanelOpen, setDemoPanelOpen] = useState(false);
+  const [adminTokenInput, setAdminTokenInput] = useState(() => sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '');
+  const [alertStatusMessage, setAlertStatusMessage] = useState('');
   const [selectedType, setSelectedType] = useState('all');
   const [selectedStatus, setSelectedStatus] = useState('all');
   const [selectedWindow, setSelectedWindow] = useState('1h');
@@ -39,13 +59,13 @@ function App() {
       setStats(data.stats);
       setChartData(data.chart);
       setIsConnected(true);
-      
+
       // Cache latest DB payload for offline mode
       localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(data));
     } catch {
       console.error("Dashboard backend offline. Loading local cache.");
       setIsConnected(false);
-      
+
       const cached = localStorage.getItem(OFFLINE_CACHE_KEY);
       if (cached) {
         const parsed = JSON.parse(cached);
@@ -72,41 +92,33 @@ function App() {
       if (!resp.ok) throw new Error('Demo status fetch failed');
       const data = await resp.json();
       setDemoMode(Boolean(data.demo_mode));
-      setDemoState(data.state || { running: false, attack_enabled: false });
+      setDemoState({ ...DEFAULT_DEMO_STATE, ...(data.state || {}) });
       if (!data.demo_mode) {
-        setDemoMessage('Demo control mode is disabled on server.');
+        setDemoMessage('Demo mode is disabled on server.');
       }
     } catch {
-      setDemoMessage('Demo control status unavailable.');
+      setDemoMode(false);
     }
   };
 
-  const callDemoControl = async (path, payload = null) => {
-    const token = localStorage.getItem(DEMO_TOKEN_KEY) || DEMO_TOKEN_FALLBACK || '';
-    if (!token) {
-      setDemoMessage('Enter admin access code to use demo controls.');
-      return;
-    }
-
+  const runDemo = async () => {
     setControlBusy(true);
+    setDemoMessage('');
     try {
-      const resp = await fetch(`${API_BASE_URL}${path}`, {
+      const resp = await fetch(`${API_BASE_URL}/api/demo/run`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Admin-Token': token,
-        },
-        body: payload ? JSON.stringify(payload) : undefined,
       });
       const data = await resp.json();
+      if (data.state) {
+        setDemoState({ ...DEFAULT_DEMO_STATE, ...data.state });
+      }
       if (!resp.ok) {
-        throw new Error(data.error || 'Control request failed');
+        throw new Error(data.error || 'Failed to start demo run.');
       }
 
-      setDemoMessage(data.message || 'Demo control updated.');
-      await fetchDemoStatus();
+      setDemoMessage(data.message || 'Demo traffic started for 30 seconds.');
     } catch (error) {
-      setDemoMessage(error.message || 'Control request failed.');
+      setDemoMessage(error.message || 'Failed to start demo run.');
     } finally {
       setControlBusy(false);
     }
@@ -115,20 +127,27 @@ function App() {
   const saveAdminToken = () => {
     const value = adminTokenInput.trim();
     if (!value) {
-      localStorage.removeItem(DEMO_TOKEN_KEY);
-      setDemoMessage('Admin token cleared.');
+      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+      setAlertStatusMessage('Admin token cleared.');
       return;
     }
-    localStorage.setItem(DEMO_TOKEN_KEY, value);
-    setDemoMessage('Admin token saved for this browser.');
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, value);
+    setAlertStatusMessage('Admin token saved for this browser session.');
   };
 
   const updateAlertStatus = async (alertId, status) => {
+    const token = (sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || adminTokenInput).trim();
+    if (!token) {
+      setAlertStatusMessage('Enter the server admin token to update alert status.');
+      return;
+    }
+
     try {
       const resp = await fetch(`${API_BASE_URL}/api/alerts/${alertId}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
+          'X-Admin-Token': token,
         },
         body: JSON.stringify({ status }),
       });
@@ -138,6 +157,7 @@ function App() {
         throw new Error(data.error || 'Failed to update alert status.');
       }
 
+      setAlertStatusMessage('');
       setAlerts(prev => prev.map(alert => {
         const currentId = alert.id || alert._id;
         if (currentId === alertId) {
@@ -146,7 +166,7 @@ function App() {
         return alert;
       }));
     } catch (error) {
-      setDemoMessage(error.message || 'Failed to update alert status.');
+      setAlertStatusMessage(error.message || 'Failed to update alert status.');
     }
   };
 
@@ -168,9 +188,10 @@ function App() {
 
   useEffect(() => {
     fetchDemoStatus();
-    const demoInterval = setInterval(fetchDemoStatus, 5000);
+    const pollMs = demoState.running ? 2000 : 5000;
+    const demoInterval = setInterval(fetchDemoStatus, pollMs);
     return () => clearInterval(demoInterval);
-  }, []);
+  }, [demoState.running]);
 
   const explainAnomaly = async (alertId, ip) => {
     setInsightData(prev => ({ ...prev, [alertId]: "Loading AI Analysis..." }));
@@ -218,71 +239,22 @@ function App() {
       </div>
 
       <div className="demo-toggle-row">
-        <button className="btn-toggle-demo" onClick={() => setDemoPanelOpen(prev => !prev)}>
-          <Settings2 size={16} />
-          {demoPanelOpen ? 'Hide Demo Controls' : 'Run Demo'}
-          {demoPanelOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+        <button
+          className="btn-toggle-demo"
+          disabled={!isConnected || !demoMode || controlBusy || demoState.running}
+          onClick={runDemo}
+        >
+          <Play size={16} />
+          {demoState.running
+            ? `Demo Running (${demoState.remaining_seconds}s left)`
+            : 'Run 30s Demo'}
         </button>
-        <span className="demo-toggle-hint">Demo controls stay hidden until you open them.</span>
+        <span className="demo-toggle-hint">
+          {demoState.running
+            ? `Generating normal (${demoState.normal_count}) & attack (${demoState.attack_count}) traffic...`
+            : demoMessage || 'Triggers a 30-second burst of normal and attack API traffic (no token required).'}
+        </span>
       </div>
-
-      {demoPanelOpen && (
-        <div className="glass-panel demo-controls">
-          <div className="panel-header">
-            <h2 className="panel-title panel-title-row"><ShieldCheck size={18} /> Demo Controls</h2>
-            <span className="panel-chip">
-              {demoState.running ? 'Simulator Running' : 'Simulator Stopped'}
-            </span>
-          </div>
-          <p className="demo-note">
-            Admin-only controls for live interview demo. Enter access code, then control simulator traffic.
-          </p>
-          <div className="token-row">
-            <input
-              className="token-input"
-              type="password"
-              placeholder="Enter admin access code"
-              value={adminTokenInput}
-              onChange={(e) => setAdminTokenInput(e.target.value)}
-            />
-            <button className="btn-dev" onClick={saveAdminToken}>Save Code</button>
-          </div>
-          <div className="control-row">
-            <button
-              className="btn-dev btn-dev-primary"
-              disabled={!demoMode || controlBusy || demoState.running}
-              onClick={() => callDemoControl('/api/demo/start')}
-            >
-              <Play size={14} /> Start Traffic
-            </button>
-            <button
-              className="btn-dev btn-dev-danger"
-              disabled={!demoMode || controlBusy || !demoState.running}
-              onClick={() => callDemoControl('/api/demo/stop')}
-            >
-              <Pause size={14} /> Stop Traffic
-            </button>
-            <button
-              className="btn-dev"
-              disabled={!demoMode || controlBusy || !demoState.running || demoState.attack_enabled}
-              onClick={() => callDemoControl('/api/demo/attack', { enabled: true })}
-            >
-              <Siren size={14} /> Attack ON
-            </button>
-            <button
-              className="btn-dev"
-              disabled={!demoMode || controlBusy || !demoState.running || !demoState.attack_enabled}
-              onClick={() => callDemoControl('/api/demo/attack', { enabled: false })}
-            >
-              <Siren size={14} /> Attack OFF
-            </button>
-          </div>
-          <p className="demo-note">
-            {demoState.attack_enabled ? 'Attack traffic is ON.' : 'Attack traffic is OFF.'}
-          </p>
-          {demoMessage && <p className="demo-message">{demoMessage}</p>}
-        </div>
-      )}
 
       <div className="grid-main">
         <div className="glass-panel">
@@ -390,6 +362,20 @@ function App() {
                   <option value="resolved">Resolved</option>
                 </select>
               </label>
+              <label className="filter-field">
+                <span className="metric-title-row"><Lock size={12} /> Admin Token (status updates)</span>
+                <div className="token-row">
+                  <input
+                    className="token-input"
+                    type="password"
+                    placeholder="Enter server admin token"
+                    value={adminTokenInput}
+                    onChange={(e) => setAdminTokenInput(e.target.value)}
+                  />
+                  <button className="btn-dev" type="button" onClick={saveAdminToken}>Save</button>
+                </div>
+              </label>
+              {alertStatusMessage && <p className="demo-message">{alertStatusMessage}</p>}
             </div>
           </div>
 
@@ -417,6 +403,11 @@ function App() {
                     <div className="alert-meta">
                       <span className="alert-meta-chip">Severity: {alert.severity || 'medium'}</span>
                       <span className="alert-meta-chip">Confidence: {alert.confidence ?? 70}%</span>
+                      {formatAlertTime(alert.timestamp) && (
+                        <span className="alert-meta-chip alert-time-chip">
+                          <Clock3 size={11} /> {formatAlertTime(alert.timestamp)}
+                        </span>
+                      )}
                     </div>
                     <div className="alert-actions">
                       <button className="btn-mini" onClick={() => updateAlertStatus(alert.id || alert._id, 'investigating')}>Investigating</button>
