@@ -1,11 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
-import { ShieldAlert, Activity, Cpu, Sparkles, Play, Filter, Clock3, Lock, Search, Ban, CheckCircle2 } from 'lucide-react';
+import {
+  ShieldAlert,
+  Activity,
+  Cpu,
+  Sparkles,
+  Play,
+  Filter,
+  Clock3,
+  Lock,
+  Search,
+  Ban,
+  CheckCircle2,
+  Sun,
+  Moon,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
 import './index.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
 const OFFLINE_CACHE_KEY = 'sentinel_offline_data';
 const ADMIN_TOKEN_STORAGE_KEY = 'sentinel_admin_token';
+const THEME_STORAGE_KEY = 'sentinel_theme';
 const CHART_WINDOWS = ['1h', '5h', '24h'];
 const WINDOW_META = {
   '1h': { label: 'Last 1 hour', bucket: '1-minute buckets' },
@@ -42,6 +59,7 @@ function formatAlertTime(timestamp) {
 }
 
 function App() {
+  const [theme, setTheme] = useState(() => localStorage.getItem(THEME_STORAGE_KEY) || 'dark');
   const [alerts, setAlerts] = useState([]);
   const [blockedIps, setBlockedIps] = useState([]);
   const [stats, setStats] = useState({ requests: 0, anomalies: 0, activeIps: 0 });
@@ -61,6 +79,17 @@ function App() {
   const [selectedType, setSelectedType] = useState('all');
   const [selectedStatus, setSelectedStatus] = useState('all');
   const [selectedWindow, setSelectedWindow] = useState('1h');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+
+  const isLight = theme === 'light';
+  const hasActiveFilter = selectedType !== 'all' || selectedStatus !== 'all';
+  const hasSavedToken = Boolean((sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '').trim());
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+  }, [theme]);
 
   const fetchDashboardData = async () => {
     try {
@@ -154,7 +183,8 @@ function App() {
   const updateAlertStatus = async (alertId, status) => {
     const token = getAdminToken();
     if (!token) {
-      setAlertStatusMessage('Enter the server admin token to update alert status.');
+      setAdminOpen(true);
+      setAlertStatusMessage('Enter the server admin token under Admin Access to update alert status.');
       return;
     }
 
@@ -222,7 +252,8 @@ function App() {
   const blockIp = async (ipAddress, reason, alertId) => {
     const token = getAdminToken();
     if (!token) {
-      setAlertStatusMessage('Enter the server admin token in Alert Filters to block an IP.');
+      setAdminOpen(true);
+      setAlertStatusMessage('Enter the server admin token under Admin Access to block an IP.');
       return;
     }
 
@@ -252,7 +283,8 @@ function App() {
   const unblockIp = async (ipAddress) => {
     const token = getAdminToken();
     if (!token) {
-      setAlertStatusMessage('Enter the server admin token in Alert Filters to unblock an IP.');
+      setAdminOpen(true);
+      setAlertStatusMessage('Enter the server admin token under Admin Access to unblock an IP.');
       return;
     }
 
@@ -286,6 +318,15 @@ function App() {
   });
 
   const currentWindowMeta = WINDOW_META[selectedWindow] || WINDOW_META['1h'];
+  const chartTickColor = isLight ? '#334155' : '#dce9ff';
+  const chartGridColor = isLight ? 'rgba(51, 65, 85, 0.16)' : 'rgba(121, 164, 230, 0.2)';
+  const chartAxisColor = isLight ? 'rgba(51, 65, 85, 0.28)' : 'rgba(121, 164, 230, 0.28)';
+  const chartTooltipBg = isLight ? 'rgba(255, 255, 255, 0.96)' : 'rgba(7, 14, 24, 0.95)';
+  const chartTooltipLabel = isLight ? '#0f172a' : '#ecf3ff';
+  const chartTooltipItem = isLight ? '#0284c7' : '#7bf0ff';
+  const lineStartColor = isLight ? '#0284c7' : '#7bf0ff';
+  const lineEndColor = isLight ? '#d97706' : '#ffc857';
+  const lineGlowColor = isLight ? 'rgba(2, 132, 199, 0.18)' : 'rgba(77, 213, 255, 0.22)';
 
   useEffect(() => {
     fetchDashboardData();
@@ -318,9 +359,20 @@ function App() {
     <div className="dashboard-container">
       <header className="header">
         <h1>SentinelAI</h1>
-        <div className={`header-status ${!isConnected ? 'header-status-disconnected' : ''}`}>
-          <div className={`status-dot ${!isConnected ? 'status-dot-disconnected' : ''}`}></div>
-          {isConnected ? "Monitoring Active" : "Backend Offline"}
+        <div className="header-actions">
+          <button
+            className="btn-theme-toggle"
+            type="button"
+            aria-label={`Switch to ${isLight ? 'dark' : 'light'} mode`}
+            onClick={() => setTheme(prev => (prev === 'light' ? 'dark' : 'light'))}
+          >
+            {isLight ? <Moon size={16} /> : <Sun size={16} />}
+            {isLight ? 'Dark' : 'Light'}
+          </button>
+          <div className={`header-status ${!isConnected ? 'header-status-disconnected' : ''}`}>
+            <div className={`status-dot ${!isConnected ? 'status-dot-disconnected' : ''}`}></div>
+            {isConnected ? "Monitoring Active" : "Backend Offline"}
+          </div>
         </div>
       </header>
 
@@ -364,7 +416,7 @@ function App() {
       </div>
 
       <div className="grid-main">
-        <div className="glass-panel">
+        <div className="glass-panel chart-panel">
           <div className="panel-header">
             <h2 className="panel-title">Traffic Volume / Minute</h2>
             <span className="panel-chip">
@@ -394,50 +446,51 @@ function App() {
                 <LineChart data={chartData} margin={{ top: 16, right: 16, left: -8, bottom: 10 }}>
                   <defs>
                     <linearGradient id="reqLine" x1="0" y1="0" x2="1" y2="0">
-                      <stop offset="0%" stopColor="#7bf0ff" />
-                      <stop offset="100%" stopColor="#ffc857" />
+                      <stop offset="0%" stopColor={lineStartColor} />
+                      <stop offset="100%" stopColor={lineEndColor} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="4 4" stroke="rgba(121, 164, 230, 0.2)" vertical={false} />
+                  <CartesianGrid strokeDasharray="4 4" stroke={chartGridColor} vertical={false} />
                   <XAxis
                     dataKey="time"
-                    tick={{ fill: '#dce9ff', fontSize: 12 }}
-                    axisLine={{ stroke: 'rgba(121, 164, 230, 0.28)' }}
-                    tickLine={{ stroke: 'rgba(121, 164, 230, 0.35)' }}
+                    tick={{ fill: chartTickColor, fontSize: 12 }}
+                    axisLine={{ stroke: chartAxisColor }}
+                    tickLine={{ stroke: chartAxisColor }}
                     minTickGap={20}
                   />
                   <YAxis
-                    tick={{ fill: '#dce9ff', fontSize: 12 }}
-                    axisLine={{ stroke: 'rgba(121, 164, 230, 0.28)' }}
-                    tickLine={{ stroke: 'rgba(121, 164, 230, 0.35)' }}
+                    tick={{ fill: chartTickColor, fontSize: 12 }}
+                    axisLine={{ stroke: chartAxisColor }}
+                    tickLine={{ stroke: chartAxisColor }}
                     allowDecimals={false}
                   />
                   <Tooltip
                     cursor={{ stroke: 'rgba(77, 213, 255, 0.35)', strokeWidth: 1 }}
                     contentStyle={{
-                      backgroundColor: 'rgba(7, 14, 24, 0.95)',
-                      border: '1px solid rgba(77, 213, 255, 0.35)',
+                      backgroundColor: chartTooltipBg,
+                      border: '1px solid var(--panel-border)',
                       borderRadius: '10px',
                     }}
-                    labelStyle={{ color: '#ecf3ff', fontWeight: 700 }}
-                    itemStyle={{ color: '#7bf0ff', fontWeight: 700 }}
+                    labelStyle={{ color: chartTooltipLabel, fontWeight: 700 }}
+                    itemStyle={{ color: chartTooltipItem, fontWeight: 700 }}
                   />
                   <Line
                     type="monotone"
                     dataKey="reqs"
-                    stroke="rgba(77, 213, 255, 0.22)"
+                    stroke={lineGlowColor}
                     strokeWidth={9}
                     dot={false}
                     activeDot={false}
                     isAnimationActive={false}
+                    tooltipType="none"
                   />
                   <Line
                     type="monotone"
                     dataKey="reqs"
                     stroke="url(#reqLine)"
                     strokeWidth={3.4}
-                    dot={{ r: 3.6, fill: '#7bf0ff', stroke: '#0a1322', strokeWidth: 1 }}
-                    activeDot={{ r: 6.5, fill: '#ffc857', stroke: '#ffffff', strokeWidth: 1.2 }}
+                    dot={{ r: 3.6, fill: lineStartColor, stroke: chartTooltipBg, strokeWidth: 1 }}
+                    activeDot={{ r: 6.5, fill: lineEndColor, stroke: chartTooltipLabel, strokeWidth: 1.2 }}
                   />
                 </LineChart>
               </ResponsiveContainer>
@@ -446,47 +499,77 @@ function App() {
         </div>
 
         <div className="alerts-column">
-          <div className="glass-panel filters-panel">
-            <div className="panel-header">
-              <h2 className="panel-title panel-title-row"><Filter size={18} /> Alert Filters</h2>
-              <span className="panel-chip">{filteredAlerts.length} shown</span>
+          <div className="glass-panel alerts-toolbar-panel">
+            <div className="alerts-toolbar-row">
+              <button
+                type="button"
+                className={`btn-drawer-toggle ${filtersOpen ? 'btn-drawer-toggle-open' : ''}`}
+                onClick={() => setFiltersOpen(prev => !prev)}
+              >
+                <Filter size={14} />
+                Filters
+                {hasActiveFilter && <span className="drawer-dot" aria-label="active filter" />}
+                {filtersOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
+              <button
+                type="button"
+                className={`btn-drawer-toggle ${adminOpen ? 'btn-drawer-toggle-open' : ''}`}
+                onClick={() => setAdminOpen(prev => !prev)}
+              >
+                <Lock size={14} />
+                Admin Access
+                {hasSavedToken && <span className="drawer-dot drawer-dot-ok" aria-label="token saved" />}
+                {adminOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
+              <span className="panel-chip toolbar-count">{filteredAlerts.length} shown</span>
             </div>
-            <div className="filter-row">
-              <label className="filter-field">
-                <span>Type</span>
-                <select value={selectedType} onChange={(e) => setSelectedType(e.target.value)}>
-                  <option value="all">All</option>
-                  <option value="Rule-based">Rule-based</option>
-                  <option value="ML-based">ML-based</option>
-                </select>
-              </label>
-              <label className="filter-field">
-                <span>Status</span>
-                <select value={selectedStatus} onChange={(e) => setSelectedStatus(e.target.value)}>
-                  <option value="all">All</option>
-                  <option value="new">New</option>
-                  <option value="investigating">Investigating</option>
-                  <option value="resolved">Resolved</option>
-                </select>
-              </label>
-              <label className="filter-field">
-                <span className="metric-title-row"><Lock size={12} /> Admin Token (status &amp; IP block)</span>
-                <div className="token-row">
-                  <input
-                    className="token-input"
-                    type="password"
-                    placeholder="Enter server admin token"
-                    value={adminTokenInput}
-                    onChange={(e) => setAdminTokenInput(e.target.value)}
-                  />
-                  <button className="btn-dev" type="button" onClick={saveAdminToken}>Save</button>
+
+            {filtersOpen && (
+              <div className="drawer-section">
+                <div className="filter-grid">
+                  <label className="filter-field">
+                    <span>Type</span>
+                    <select value={selectedType} onChange={(e) => setSelectedType(e.target.value)}>
+                      <option value="all">All</option>
+                      <option value="Rule-based">Rule-based</option>
+                      <option value="ML-based">ML-based</option>
+                    </select>
+                  </label>
+                  <label className="filter-field">
+                    <span>Status</span>
+                    <select value={selectedStatus} onChange={(e) => setSelectedStatus(e.target.value)}>
+                      <option value="all">All</option>
+                      <option value="new">New</option>
+                      <option value="investigating">Investigating</option>
+                      <option value="resolved">Resolved</option>
+                    </select>
+                  </label>
                 </div>
-              </label>
-              {alertStatusMessage && <p className="demo-message">{alertStatusMessage}</p>}
-            </div>
+              </div>
+            )}
+
+            {adminOpen && (
+              <div className="drawer-section">
+                <label className="filter-field">
+                  <span>Server Admin Token (status updates &amp; IP blocks)</span>
+                  <div className="token-row">
+                    <input
+                      className="token-input"
+                      type="password"
+                      placeholder="Enter server admin token"
+                      value={adminTokenInput}
+                      onChange={(e) => setAdminTokenInput(e.target.value)}
+                    />
+                    <button className="btn-dev" type="button" onClick={saveAdminToken}>Save</button>
+                  </div>
+                </label>
+              </div>
+            )}
+
+            {alertStatusMessage && <p className="demo-message toolbar-message">{alertStatusMessage}</p>}
           </div>
 
-          <div className="glass-panel">
+          <div className="glass-panel alerts-panel">
             <div className="panel-header">
               <h2 className="panel-title">Recent Alerts</h2>
               <span className="panel-chip">
