@@ -10,7 +10,9 @@
 ![pytest](https://img.shields.io/badge/pytest-10%20passing-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)
 
-A full-stack API security monitoring system combining **rule-based rate limiting**, **baseline-trained Isolation Forest ML**, **bounded Gemini function-calling investigations**, and **human-in-the-loop IP blocking** — served from a single lightweight Gunicorn process and a dark glassmorphic React dashboard.
+A full-stack API security monitoring system combining **rule-based rate limiting**, **baseline-trained Isolation Forest ML**, **bounded Gemini function-calling investigations**, and **human-in-the-loop IP blocking** — served from a single lightweight Gunicorn process and a glassmorphic React dashboard with dark/light mode.
+
+**Live Demo:** [sentinel-ai-iota-five.vercel.app](https://sentinel-ai-iota-five.vercel.app)
 
 ## Table of Contents
 
@@ -47,6 +49,7 @@ SentinelAI monitors API traffic in real-time and turns raw request logs into act
 ┌─────────────────────────────────────────────────────────────────┐
 │                      React Frontend (Vite)                      │
 │  - Real-time traffic chart (1h / 5h / 24h) + alert timestamps   │
+│  - Dark/Light mode + collapsible Filters & Admin Access toggles │
 │  - One-click "Run 30s Demo" button (no token required)          │
 │  - Investigation step trace + manual Block/Unblock IP controls  │
 └───────────────────────────────┬─────────────────────────────────┘
@@ -205,8 +208,8 @@ python -m pytest tests -v
 │   └── .env.example               # Backend template env file
 ├── frontend/
 │   ├── src/
-│   │   ├── App.jsx                # Dashboard, 30s demo, investigation trace & Block IP UI
-│   │   ├── index.css              # Dark glassmorphic styling
+│   │   ├── App.jsx                # Dashboard, dark/light toggle, 30s demo, investigation UI
+│   │   ├── index.css              # Dark/light glassmorphic styling
 │   │   └── main.jsx               # Entry point
 │   ├── vite.config.js             # Vite bundler config
 │   ├── eslint.config.js           # Linting rules
@@ -344,7 +347,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 VITE_API_BASE_URL=http://localhost:5000
 ```
 
-> Never put admin tokens in frontend environment variables. Paste `DEMO_ADMIN_TOKEN` at runtime in the **Alert Filters** panel only when updating alert status or blocking/unblocking IPs (`sessionStorage` only).
+> Never put admin tokens in frontend environment variables. Paste `DEMO_ADMIN_TOKEN` at runtime in the collapsible **Admin Access** panel only when updating alert status or blocking/unblocking IPs (`sessionStorage` only).
 
 ---
 
