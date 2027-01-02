@@ -178,6 +178,8 @@ python evaluate.py
 | `endpoint_scan` (`20–40 req/min`) | 15 | 0 | 15 | 15 |
 | `slow_brute_force` (`12–28 req/min`) | 15 | 0 | 15 | 15 |
 
+Across 30 further synthetic test sets (seeds 100 to 129, `evaluate_seeds.py`), the combined detector averaged 95.6% precision (lowest 90%) with 100% recall. Isolation Forest alone scored the same.
+
 > *Note: These results come from a **synthetic** benchmark where traffic profiles are cleaner than production traffic (shared NATs, mobile retries, webhook bursts). The key takeaway is that rule-based limits alone miss low-rate `endpoint_scan` and `slow_brute_force` attacks, while the baseline-trained Isolation Forest catches them without flagging busy honest users.*
 
 ### Running Pytest
@@ -200,6 +202,7 @@ python -m pytest tests -v
 │   ├── detector.py                # 60s features, rule engine, baseline IsolationForest
 │   ├── investigator.py            # Bounded Gemini function-calling agent + template fallback
 │   ├── evaluate.py                # Offline labelled evaluation benchmark (no server needed)
+│   ├── evaluate_seeds.py          # Multi-seed stability check (seeds 100–129)
 │   ├── tests/
 │   │   ├── test_detector.py       # Feature math, windowing, baseline ML & evaluate() tests
 │   │   └── test_investigator.py   # Tool bounds, step cap, fallback, caching & block auth tests
